@@ -1,0 +1,590 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#05050a">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Cinema VR</title>
+<script>
+  // cattura subito l'evento di installazione (può arrivare prima del modulo)
+  window.__bip = null;
+  addEventListener('beforeinstallprompt', e => { e.preventDefault(); window.__bip = e; window.dispatchEvent(new Event('bip-ready')); });
+</script>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#eee;font-family:system-ui,sans-serif;overflow:hidden}
+  canvas{display:block;touch-action:none}
+  #menu{position:fixed;inset:0;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:safe center;gap:12px;padding:20px;background:#0b0b12;text-align:center}
+  h1{margin:0 0 4px}
+  button,label.btn{font:600 17px system-ui;padding:14px 22px;border:0;border-radius:12px;background:#4c5fd7;color:#fff;width:min(320px,90%);box-sizing:border-box}
+  button:disabled{opacity:.35}
+  button.alt{background:#2a2a38}
+  button.on{background:#1f8f55}
+  input[type=file]{display:none}
+  p{margin:0;max-width:380px;color:#aaa;font-size:14px;line-height:1.4}
+  p b{color:#ddd}
+  .row{display:flex;align-items:center;gap:10px;width:min(320px,90%);font-size:14px;color:#bbb}
+  .row input{flex:1}
+  video{position:fixed;width:2px;height:2px;opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="menu">
+  <h1>Cinema VR</h1>
+  <label class="btn">Scegli un video<input id="file" type="file" accept="video/*"></label>
+  <p id="info">Nessun video scelto</p>
+  <button id="hands" class="alt">Gesti con le mani: NO</button>
+  <div class="row"><span>Luce sala</span><input id="lum" type="range" min="0.4" max="2.2" step="0.1" value="1"></div>
+  <button id="vr" disabled>Entra con il visore</button>
+  <button id="flat" class="alt" disabled>Prova senza visore</button>
+  <button id="install" class="alt" style="display:none">Installa come app</button>
+  <p><b>Tocco breve:</b> play / pausa. <b>Tieni premuto:</b> ricentra lo schermo. <b>Indietro:</b> torna al menu.</p>
+  <p><b>Gesti (con la fotocamera):</b> pizzica pollice e indice = play / pausa. Tieni il pizzico e muovi la mano a destra o sinistra = avanti / indietro. Tieni il pizzico e muovi su o giù = volume.</p>
+  <p>Con "Prova senza visore" i gesti usano la fotocamera frontale, per provarli alla scrivania.</p>
+</div>
+<video id="video" playsinline loop></video>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+const $ = id => document.getElementById(id);
+const video = $('video');
+const store = {
+  get(k, d){ try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x020205);
+const camera = new THREE.PerspectiveCamera(75, 1, 0.05, 100);
+scene.add(camera);                       // serve per gli elementi fissi alla testa (HUD)
+const stereo = new THREE.StereoCamera();
+stereo.eyeSep = 0.064;
+
+// =====================================================================
+//  SALA
+// =====================================================================
+const ROWS = [-3,-2,-1,0,1,2,3];
+const ROW_D = 1.3, STEP = 0.22, FLOOR0 = -1.25;
+const rowY = k => FLOOR0 + STEP*k;
+const CEIL = 4.2, ZF = -11, ZB = 8, HALF_W = 8;
+
+const lam = (color, emissive = 0x000000) => new THREE.MeshLambertMaterial({color, emissive});
+const bas = color => new THREE.MeshBasicMaterial({color});
+
+function box(w,h,d,material,x,y,z,parent = scene){
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), material);
+  m.position.set(x,y,z); parent.add(m); return m;
+}
+
+const M_CARPET = lam(0x3a2028, 0x0c0508);
+const M_WALL   = lam(0x3c1c26, 0x0e0508);
+const M_CEIL   = lam(0x4a4d60, 0x0a0b10);
+const M_BEAM   = lam(0x363949, 0x08080c);
+const M_SEAT   = lam(0x7c1a2e, 0x1c0408);
+const M_ARM    = lam(0x2a2a32, 0x050508);
+const M_DARK   = lam(0x202026, 0x040406);
+const M_SPK    = lam(0x2a2b33, 0x08080b);
+const M_RIM    = lam(0x8a8d99, 0x1c1d22);
+const M_CONE   = lam(0x0d0d10, 0x000000);
+const M_STAGE  = lam(0x2a1a1e, 0x0a0506);
+const M_CURT_A = lam(0x8a1226, 0x200308);
+const M_CURT_B = lam(0x5e0b19, 0x150206);
+const M_BLACK  = lam(0x050507, 0x000000);
+
+// ---- pavimento a gradoni ----
+const frontFloorTop = rowY(-3);
+box(HALF_W*2, frontFloorTop+3.5, 6.5, M_CARPET, 0, frontFloorTop-(frontFloorTop+3.5)/2, (ZF + -4.55)/2);
+const STAGE_TOP = frontFloorTop + 0.4;
+box(HALF_W*2, 0.4, 3.6, M_STAGE, 0, frontFloorTop + 0.2, ZF + 1.8);
+box(HALF_W*2-.4, .03, .03, bas(0xa05a28), 0, STAGE_TOP + .015, ZF + 3.6);
+
+for (const k of ROWS){
+  const top = rowY(k), zc = k*ROW_D, h = top + 3.5;
+  box(HALF_W*2, h, ROW_D, M_CARPET, 0, top - h/2, zc);
+  box(HALF_W*2-.4, .03, .03, bas(0xc06a2a), 0, top + .015, zc - ROW_D/2 + .03);   // led sul bordo del gradino
+}
+const backTop = rowY(3);
+box(HALF_W*2, backTop+3.5, ZB - 4.55, M_CARPET, 0, backTop-(backTop+3.5)/2, (4.55+ZB)/2);
+
+// ---- pareti, soffitto ----
+const wallMidY = (CEIL - 3.5)/2;
+const wallH = CEIL + 3.5;
+box(.2, wallH, ZB-ZF, M_WALL, -HALF_W-.1, wallMidY, (ZB+ZF)/2);
+box(.2, wallH, ZB-ZF, M_WALL,  HALF_W+.1, wallMidY, (ZB+ZF)/2);
+box(HALF_W*2+.4, wallH, .2, M_WALL, 0, wallMidY, ZB+.1);
+box(HALF_W*2+.4, wallH, .2, M_BLACK, 0, wallMidY, ZF-.1);
+box(HALF_W*2+.4, .2, ZB-ZF+.4, M_CEIL, 0, CEIL+.1, (ZB+ZF)/2);
+
+// pannelli acustici sulle pareti laterali e in fondo
+const slatCount = 20 * 2;
+const slats = new THREE.InstancedMesh(new THREE.BoxGeometry(.14, 4.9, .5), lam(0xffffff, 0x0a0305), slatCount);
+slats.frustumCulled = false;
+{
+  const m4 = new THREE.Matrix4(), c1 = new THREE.Color(0x4a2230), c2 = new THREE.Color(0x321620);
+  let i = 0;
+  for (const side of [-1,1]) for (let n=0; n<20; n++){
+    slats.setMatrixAt(i, m4.makeTranslation(side*(HALF_W-.1), CEIL/2 - .25 + .5, ZF + 1 + n*.9));
+    slats.setColorAt(i, n%2 ? c1 : c2); i++;
+  }
+  scene.add(slats);
+}
+const backSlats = new THREE.InstancedMesh(new THREE.BoxGeometry(.5, 4.9, .14), lam(0xffffff, 0x0a0305), 17);
+backSlats.frustumCulled = false;
+{
+  const m4 = new THREE.Matrix4(), c1 = new THREE.Color(0x4a2230), c2 = new THREE.Color(0x321620);
+  for (let n=0; n<17; n++){
+    backSlats.setMatrixAt(n, m4.makeTranslation(-7.2 + n*.9, CEIL/2 + .25, ZB-.1));
+    backSlats.setColorAt(n, n%2 ? c1 : c2);
+  }
+  scene.add(backSlats);
+}
+
+// travi e faretti del soffitto
+const beams = new THREE.InstancedMesh(new THREE.BoxGeometry(HALF_W*2, .3, .32), M_BEAM, 6);
+beams.frustumCulled = false;
+{
+  const m4 = new THREE.Matrix4();
+  [-9,-6,-3,0,3,6].forEach((z,i) => beams.setMatrixAt(i, m4.makeTranslation(0, CEIL-.15, z)));
+  scene.add(beams);
+}
+const downGeo = new THREE.CircleGeometry(.22, 20); downGeo.rotateX(Math.PI/2);
+const downs = new THREE.InstancedMesh(downGeo, bas(0xcaa27c), 25);
+downs.frustumCulled = false;
+{
+  const m4 = new THREE.Matrix4(); let i = 0;
+  for (const x of [-6,-3,0,3,6]) for (const z of [-7.5,-4.5,-1.5,1.5,4.5]) downs.setMatrixAt(i++, m4.makeTranslation(x, CEIL-.012, z));
+  scene.add(downs);
+}
+// strisce led (soffitto blu, pavimento caldo)
+for (const side of [-1,1]){
+  box(.16, .06, ZB-ZF-.6, bas(0x4658d8), side*(HALF_W-.35), CEIL-.04, (ZB+ZF)/2);
+  box(.06, .05, ZB-ZF-.6, bas(0x9a5226), side*(HALF_W-.02), rowY(3)+.5, (ZB+ZF)/2);
+}
+box(HALF_W*2-1, .06, .16, bas(0x4658d8), 0, CEIL-.04, ZB-.4);
+box(HALF_W*2-1, .06, .16, bas(0x4658d8), 0, CEIL-.04, ZF+.4);
+
+// ---- casse ----
+function speaker(w,h,d, rotY = 0, parent = scene){
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.BoxGeometry(w,h,d), M_SPK));
+  const driver = (y, r) => {
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(r, r*.13, 8, 28), M_RIM);
+    const cone = new THREE.Mesh(new THREE.CircleGeometry(r*.95, 28), M_CONE);
+    const cap = new THREE.Mesh(new THREE.CircleGeometry(r*.28, 16), M_RIM);
+    rim.position.set(0,y,d/2+.004); cone.position.set(0,y,d/2+.008); cap.position.set(0,y,d/2+.012);
+    g.add(rim, cone, cap);
+  };
+  if (h > 1.4){ driver(-h*.2, w*.36); driver(h*.16, w*.26); driver(h*.34, w*.1); }
+  else driver(0, Math.min(w,h)*.36);
+  g.rotation.y = rotY; parent.add(g); return g;
+}
+// frontali + sub
+for (const s of [-1,1]){
+  const main = speaker(1.1, 2.3, .8, 0); main.position.set(s*5.8, STAGE_TOP + 1.15, -9.6);
+  const sub  = speaker(1.3, 1.0, .9, 0); sub.position.set(s*7.0, STAGE_TOP + .5, -9.5);
+  // casse surround sulle pareti laterali
+  for (const z of [-6,-2,2,6]){
+    const sp = speaker(.38, .6, .4, s > 0 ? -Math.PI/2 : Math.PI/2);
+    sp.position.set(s*(HALF_W-.45), 2.1, z);
+  }
+  // casse posteriori
+  const rear = speaker(.38, .6, .4, Math.PI);
+  rear.position.set(s*5, 2.1, ZB-.45);
+}
+// casse a soffitto
+for (const x of [-3.5, 3.5]) for (const z of [-6,-1,4]){
+  const c = new THREE.Mesh(new THREE.CylinderGeometry(.26,.26,.12,24), M_SPK);
+  c.position.set(x, CEIL-.06, z); scene.add(c);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(.2,.025,8,24), M_RIM);
+  ring.rotation.x = Math.PI/2; ring.position.set(x, CEIL-.125, z); scene.add(ring);
+}
+
+// ---- tende rosse e mantovana ----
+for (const s of [-1,1]) for (let n=0; n<10; n++){
+  const x = s*(5.0 + n*.3);
+  const h = CEIL - STAGE_TOP;
+  box(.3, h, .22, n%2 ? M_CURT_A : M_CURT_B, x, STAGE_TOP + h/2, ZF + (n%2 ? .55 : .75));
+}
+box(HALF_W*2, .8, .5, M_CURT_B, 0, CEIL-.4, ZF+.7);
+
+// ---- poltrone ----
+const seatXs = []; for (let x=-6.3; x<=6.31; x+=.9) seatXs.push(+x.toFixed(2));
+const nSeats = ROWS.length * seatXs.length;
+const cush = new THREE.InstancedMesh(new THREE.BoxGeometry(.72,.14,.64), M_SEAT, nSeats);
+const back = new THREE.InstancedMesh(new THREE.BoxGeometry(.72,.85,.12), M_SEAT, nSeats);
+const base = new THREE.InstancedMesh(new THREE.BoxGeometry(.4,.3,.4), M_DARK, nSeats);
+const arms = new THREE.InstancedMesh(new THREE.BoxGeometry(.07,.12,.6), M_ARM, ROWS.length*(seatXs.length+1));
+for (const m of [cush,back,base,arms]) m.frustumCulled = false;
+{
+  const m4 = new THREE.Matrix4(); let i = 0, a = 0;
+  for (const k of ROWS){
+    const top = rowY(k), z = k*ROW_D;
+    for (const x of seatXs){
+      cush.setMatrixAt(i, m4.makeTranslation(x, top+.38, z));
+      back.setMatrixAt(i, m4.makeTranslation(x, top+.87, z+.3));
+      base.setMatrixAt(i, m4.makeTranslation(x, top+.15, z+.05));
+      i++;
+    }
+    for (let s=0; s<=seatXs.length; s++) arms.setMatrixAt(a++, m4.makeTranslation(seatXs[0]-.45+s*.9, top+.5, z));
+  }
+  scene.add(cush, back, base, arms);
+}
+
+// insegne di uscita e finestra del proiettore
+for (const s of [-1,1]) box(.55,.2,.04, bas(0x1fa354), s*7.3, 2.7, ZB-.02);
+box(1.5,.55,.05, bas(0x8c9cc8), 0, 2.4, ZB-.05);
+
+// ---- luci ----
+const ambient = new THREE.AmbientLight(0xffffff, 2.4);
+const hemi = new THREE.HemisphereLight(0x8089c4, 0x80687a, 1.6);
+scene.add(ambient, hemi);
+const glow = new THREE.PointLight(0x8899ff, 20, 30, 2);      // riflesso dello schermo
+glow.position.set(0, 1.0, -7.6); scene.add(glow);
+
+let lum = store.get('lum', 1);
+$('lum').value = lum;
+function applyLum(){ ambient.intensity = 2.4*lum; hemi.intensity = 1.6*lum; }
+applyLum();
+$('lum').addEventListener('input', e => { lum = +e.target.value; store.set('lum', lum); applyLum(); });
+
+// =====================================================================
+//  SCHERMO
+// =====================================================================
+const SCREEN_Z = -9.2;
+const texture = new THREE.VideoTexture(video);
+texture.colorSpace = THREE.SRGBColorSpace;
+const screenMesh = new THREE.Mesh(new THREE.PlaneGeometry(1,1), new THREE.MeshBasicMaterial({color:0x1b1b28, toneMapped:false}));
+const frame = new THREE.Mesh(new THREE.BoxGeometry(1,1,.1), M_BLACK);
+scene.add(screenMesh, frame);
+
+function layoutScreen(aspect){
+  let w = 8, h = w/aspect;
+  if (h > 4.6){ h = 4.6; w = h*aspect; }
+  if (w > 8.6){ w = 8.6; h = w/aspect; }
+  const cy = STAGE_TOP + .35 + h/2;
+  screenMesh.scale.set(w,h,1); screenMesh.position.set(0,cy,SCREEN_Z);
+  frame.scale.set(w+.5,h+.5,1); frame.position.set(0,cy,SCREEN_Z-.06);
+}
+layoutScreen(16/9);
+
+video.addEventListener('loadedmetadata', () => {
+  layoutScreen(video.videoWidth / video.videoHeight);
+  screenMesh.material.map = texture;
+  screenMesh.material.color.set(0xffffff);
+  screenMesh.material.needsUpdate = true;
+  $('vr').disabled = $('flat').disabled = false;
+});
+video.addEventListener('error', () => $('info').textContent = 'Formato non supportato dal browser. Prova un file MP4 (H.264).');
+
+$('file').addEventListener('change', e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  if (video.src) URL.revokeObjectURL(video.src);
+  $('vr').disabled = $('flat').disabled = true;
+  video.src = URL.createObjectURL(f);        // il video resta sul telefono
+  $('info').textContent = f.name;
+});
+
+// luce della sala che segue i colori del film
+const amb = document.createElement('canvas'); amb.width = 16; amb.height = 9;
+const actx = amb.getContext('2d', {willReadFrequently:true});
+let lastAmb = 0, ar = .3, ag = .3, ab = .5, al = .1;
+function updateAmbient(now){
+  if (now - lastAmb < 150) return; lastAmb = now;
+  if (!video.paused && video.readyState >= 2){
+    try {
+      actx.drawImage(video, 0, 0, 16, 9);
+      const d = actx.getImageData(0,0,16,9).data; let r=0,g=0,b=0;
+      for (let i=0; i<d.length; i+=4){ r+=d[i]; g+=d[i+1]; b+=d[i+2]; }
+      const n = d.length/4*255; r/=n; g/=n; b/=n;
+      const l = (r+g+b)/3, boost = l > .01 ? Math.min(1/Math.max(r,g,b,.05), 4) : 1;
+      ar += (Math.min(1,r*boost)-ar)*.5; ag += (Math.min(1,g*boost)-ag)*.5; ab += (Math.min(1,b*boost)-ab)*.5; al += (l-al)*.5;
+    } catch {}
+  }
+  glow.color.setRGB(ar, ag, ab);
+  glow.intensity = 14 + 150*al;
+}
+
+// =====================================================================
+//  GIROSCOPIO
+// =====================================================================
+let orient = null, yawOffset = 0, needRecenter = true, dragYaw = 0, dragPitch = 0;
+addEventListener('deviceorientation', e => { if (e.alpha !== null) orient = e; });
+
+const zee = new THREE.Vector3(0,0,1), up = new THREE.Vector3(0,1,0);
+const q1 = new THREE.Quaternion(-Math.SQRT1_2,0,0,Math.SQRT1_2);
+const q = new THREE.Quaternion(), qScreen = new THREE.Quaternion(), qYaw = new THREE.Quaternion();
+const euler = new THREE.Euler(), fwd = new THREE.Vector3();
+const rad = THREE.MathUtils.degToRad;
+
+function updateHead(){
+  if (!orient) { camera.rotation.set(dragPitch, dragYaw, 0, 'YXZ'); return; }
+  euler.set(rad(orient.beta), rad(orient.alpha), -rad(orient.gamma), 'YXZ');
+  q.setFromEuler(euler).multiply(q1)
+   .multiply(qScreen.setFromAxisAngle(zee, -rad(screen.orientation?.angle || 0)));
+  if (needRecenter) {
+    fwd.set(0,0,-1).applyQuaternion(q);
+    yawOffset = -Math.atan2(-fwd.x, -fwd.z);
+    needRecenter = false;
+  }
+  camera.quaternion.copy(qYaw.setFromAxisAngle(up, yawOffset)).multiply(q);
+}
+
+// =====================================================================
+//  HUD fisso alla testa: messaggi e scheletro della mano
+// =====================================================================
+const hud = new THREE.Group();
+hud.position.set(0, -.08, -1.1);
+camera.add(hud);
+
+const HW = 1.0, HH = .75;                       // dimensioni del "piano" della fotocamera
+const handPos = new THREE.BufferAttribute(new Float32Array(21*3), 3);
+const BONES = [0,1,1,2,2,3,3,4, 0,5,5,6,6,7,7,8, 5,9,9,10,10,11,11,12, 9,13,13,14,14,15,15,16, 13,17,17,18,18,19,19,20, 0,17];
+const lineGeo = new THREE.BufferGeometry(); lineGeo.setAttribute('position', handPos); lineGeo.setIndex(BONES);
+const ptsGeo = new THREE.BufferGeometry();  ptsGeo.setAttribute('position', handPos);
+const handLines = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({color:0xffffff, transparent:true, opacity:.8, depthTest:false}));
+const handPts = new THREE.Points(ptsGeo, new THREE.PointsMaterial({color:0xffffff, size:.014, transparent:true, depthTest:false}));
+const pinchDot = new THREE.Mesh(new THREE.SphereGeometry(.014, 12, 8), new THREE.MeshBasicMaterial({color:0x55ff99, depthTest:false}));
+for (const o of [handLines, handPts, pinchDot]){ o.frustumCulled = false; o.renderOrder = 999; o.visible = false; hud.add(o); }
+
+const tcv = document.createElement('canvas'); tcv.width = 512; tcv.height = 96;
+const tctx = tcv.getContext('2d');
+const ttex = new THREE.CanvasTexture(tcv); ttex.colorSpace = THREE.SRGBColorSpace;
+const toastSprite = new THREE.Sprite(new THREE.SpriteMaterial({map:ttex, transparent:true, depthTest:false, opacity:0}));
+toastSprite.scale.set(.6, .1125, 1); toastSprite.position.set(0, .3, 0); toastSprite.renderOrder = 1000;
+hud.add(toastSprite);
+let toastUntil = 0;
+function toast(text, ms = 1500){
+  tctx.clearRect(0,0,512,96);
+  tctx.fillStyle = 'rgba(10,10,22,.78)'; tctx.fillRect(0,0,512,96);
+  tctx.fillStyle = '#fff'; tctx.font = '600 38px system-ui, sans-serif';
+  tctx.textAlign = 'center'; tctx.textBaseline = 'middle'; tctx.fillText(text, 256, 50);
+  ttex.needsUpdate = true; toastUntil = performance.now() + ms;
+}
+const fmt = s => { s = Math.max(0, Math.round(s)); return Math.floor(s/60) + ':' + String(s%60).padStart(2,'0'); };
+
+// =====================================================================
+//  RICONOSCIMENTO MANI (MediaPipe)
+// =====================================================================
+let handsPref = store.get('hands', false);
+const refreshHandsBtn = () => { $('hands').textContent = 'Gesti con le mani: ' + (handsPref ? 'SÌ' : 'NO'); $('hands').classList.toggle('on', handsPref); $('hands').classList.toggle('alt', !handsPref); };
+refreshHandsBtn();
+$('hands').onclick = () => { handsPref = !handsPref; store.set('hands', handsPref); refreshHandsBtn(); };
+
+let handLandmarker = null, camStream = null, handsReady = false, mirrorX = false;
+const camVideo = document.createElement('video');
+camVideo.playsInline = true; camVideo.muted = true;
+const VER = '0.10.14';
+
+async function initHands(front){
+  mirrorX = front;
+  toast('Carico il riconoscimento mani…', 4000);
+  camStream = await navigator.mediaDevices.getUserMedia({
+    video: {facingMode: {ideal: front ? 'user' : 'environment'}, width: {ideal: 640}, height: {ideal: 480}},
+    audio: false
+  });
+  camVideo.srcObject = camStream;
+  await camVideo.play();
+  if (!handLandmarker){
+    const vision = await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}/vision_bundle.mjs`);
+    const files = await vision.FilesetResolver.forVisionTasks(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}/wasm`);
+    const opts = delegate => ({
+      baseOptions: {modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate},
+      runningMode: 'VIDEO', numHands: 1
+    });
+    try { handLandmarker = await vision.HandLandmarker.createFromOptions(files, opts('GPU')); }
+    catch { handLandmarker = await vision.HandLandmarker.createFromOptions(files, opts('CPU')); }
+  }
+  handsReady = true;
+  toast('Mani attive: pizzica per play / pausa', 2500);
+}
+function stopHands(){
+  handsReady = false;
+  camStream?.getTracks().forEach(t => t.stop()); camStream = null;
+  camVideo.srcObject = null;
+  for (const o of [handLines, handPts, pinchDot]) o.visible = false;
+  G.pinch = false;
+}
+
+// stato dei gesti
+const G = {pinch:false, t0:0, x0:0, y0:0, mode:null, startTime:0, startVol:1, seekTo:0, sx:null, sy:null, lastSeen:0};
+const SEEK_RANGE = 150;       // secondi per una mano che attraversa tutta l'immagine
+const clamp = (v,a,b) => Math.min(b, Math.max(a, v));
+
+function releasePinch(apply){
+  if (!G.pinch) return;
+  G.pinch = false;
+  pinchDot.visible = false;
+  const now = performance.now();
+  if (!apply) return;
+  if (G.mode === 'seek'){ video.currentTime = G.seekTo; toast('Vai a ' + fmt(G.seekTo)); }
+  else if (G.mode === null && now - G.t0 < 700){
+    if (video.paused){ video.play(); toast('Play'); } else { video.pause(); toast('Pausa'); }
+  }
+}
+
+function onHand(raw, aspect, now){
+  G.lastSeen = now;
+  const lm = raw.map(p => ({x: mirrorX ? 1 - p.x : p.x, y: p.y}));
+  const d = (a,b) => Math.hypot((a.x-b.x)*aspect, a.y-b.y);
+  const size = d(lm[0], lm[9]) || 1e-3;
+  const ratio = d(lm[4], lm[8]) / size;
+  const rx = (lm[4].x + lm[8].x)/2, ry = (lm[4].y + lm[8].y)/2;
+  G.sx = G.sx === null ? rx : G.sx + (rx - G.sx)*.5;
+  G.sy = G.sy === null ? ry : G.sy + (ry - G.sy)*.5;
+
+  if (!G.pinch && ratio < .30){
+    G.pinch = true; G.t0 = now; G.x0 = G.sx; G.y0 = G.sy; G.mode = null;
+    G.startTime = video.currentTime; G.startVol = video.volume;
+  } else if (G.pinch && ratio > .48){
+    releasePinch(true);
+  }
+
+  if (G.pinch){
+    const dx = G.sx - G.x0, dy = G.sy - G.y0;
+    if (G.mode === null){
+      if (Math.abs(dx) > .07 && Math.abs(dx) >= Math.abs(dy)) G.mode = 'seek';
+      else if (Math.abs(dy) > .07) G.mode = 'vol';
+    }
+    if (G.mode === 'seek'){
+      const dur = isFinite(video.duration) ? video.duration : 1e9;
+      G.seekTo = clamp(G.startTime + dx*SEEK_RANGE, 0, dur);
+      toast((dx >= 0 ? 'Avanti ' : 'Indietro ') + fmt(G.startTime) + ' → ' + fmt(G.seekTo), 400);
+    } else if (G.mode === 'vol'){
+      video.volume = clamp(G.startVol - dy*2.2, 0, 1);
+      toast('Volume ' + Math.round(video.volume*100) + '%', 400);
+    }
+  }
+
+  // scheletro della mano
+  const col = G.pinch ? 0x55ff99 : 0xffffff;
+  handLines.material.color.setHex(col); handPts.material.color.setHex(col);
+  for (let i=0; i<21; i++) handPos.setXYZ(i, (lm[i].x-.5)*HW, (.5-lm[i].y)*HH, 0);
+  handPos.needsUpdate = true;
+  pinchDot.position.set((G.sx-.5)*HW, (.5-G.sy)*HH, 0);
+  handLines.visible = handPts.visible = true;
+  pinchDot.visible = G.pinch;
+}
+
+let lastVT = -1, lastDet = 0;
+function detectHands(now){
+  if (!handsReady || !handLandmarker || camVideo.readyState < 2) return;
+  if (now - lastDet < 45) return;
+  if (camVideo.currentTime === lastVT) return;
+  lastVT = camVideo.currentTime; lastDet = now;
+  let res;
+  try { res = handLandmarker.detectForVideo(camVideo, now); } catch { return; }
+  const aspect = (camVideo.videoWidth / camVideo.videoHeight) || 4/3;
+  if (res.landmarks && res.landmarks.length) onHand(res.landmarks[0], aspect, now);
+  else {
+    handLines.visible = handPts.visible = false; pinchDot.visible = false;
+    if (G.pinch && now - G.lastSeen > 350) releasePinch(false);
+    if (now - G.lastSeen > 350){ G.sx = G.sy = null; }
+  }
+}
+
+// =====================================================================
+//  AVVIO / USCITA
+// =====================================================================
+let running = false, vrMode = false, wakeLock = null;
+
+async function start(vr){
+  vrMode = vr; running = true; needRecenter = true;
+  if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function'){
+    try { await DeviceOrientationEvent.requestPermission(); } catch {}
+  }
+  video.play().catch(() => {});
+  $('menu').style.display = 'none';
+  try { await document.documentElement.requestFullscreen(); } catch {}
+  try { await screen.orientation.lock('landscape'); } catch {}
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+  try { history.pushState({vr:1}, ''); } catch {}
+  resize();
+  setTimeout(() => needRecenter = true, 1200);   // tempo per infilare il telefono
+  if (handsPref){
+    initHands(!vr).catch(err => { handsReady = false; toast('Mani non disponibili', 3000); console.warn(err); });
+  }
+}
+function stop(){
+  if (!running) return;
+  running = false; video.pause(); wakeLock?.release(); stopHands();
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  $('menu').style.display = 'flex';
+}
+$('vr').onclick = () => start(true);
+$('flat').onclick = () => start(false);
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) stop(); });
+addEventListener('popstate', () => { if (running) stop(); });
+
+// installazione come app
+function showInstall(){ if (window.__bip) $('install').style.display = ''; }
+showInstall(); addEventListener('bip-ready', showInstall);
+$('install').onclick = async () => {
+  const e = window.__bip; if (!e) return;
+  e.prompt(); try { await e.userChoice; } catch {}
+  window.__bip = null; $('install').style.display = 'none';
+};
+addEventListener('appinstalled', () => $('install').style.display = 'none');
+
+// ---- tocco ----
+let down = null;
+const el = renderer.domElement;
+el.addEventListener('pointerdown', e => {
+  down = {x:e.clientX, y:e.clientY, moved:false, long:false};
+  down.timer = setTimeout(() => { down.long = true; needRecenter = true; dragYaw = dragPitch = 0; toast('Schermo ricentrato'); }, 700);
+});
+el.addEventListener('pointermove', e => {
+  if (!down) return;
+  const dx = e.clientX-down.x, dy = e.clientY-down.y;
+  if (!down.moved && Math.hypot(dx,dy) < 10) return;
+  down.moved = true; clearTimeout(down.timer);
+  dragYaw += dx*.004; dragPitch += dy*.004;
+  down.x = e.clientX; down.y = e.clientY;
+});
+el.addEventListener('pointerup', () => {
+  if (!down) return;
+  clearTimeout(down.timer);
+  if (!down.moved && !down.long) video.paused ? video.play() : video.pause();
+  down = null;
+});
+el.addEventListener('pointercancel', () => { clearTimeout(down?.timer); down = null; });
+
+function resize(){ renderer.setSize(innerWidth, innerHeight); }
+addEventListener('resize', resize);
+resize();
+
+renderer.setAnimationLoop(() => {
+  if (!running) return;
+  const now = performance.now();
+  updateHead();
+  updateAmbient(now);
+  detectHands(now);
+  toastSprite.material.opacity = clamp((toastUntil - now)/300, 0, 1);
+
+  const w = innerWidth, h = innerHeight;
+  camera.aspect = w/h;
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld();
+  if (!vrMode) { renderer.setScissorTest(false); renderer.setViewport(0,0,w,h); renderer.render(scene,camera); return; }
+  camera.aspect = (w/2)/h;
+  camera.updateProjectionMatrix();
+  stereo.aspect = 1;
+  stereo.update(camera);
+  renderer.setScissorTest(true);
+  [stereo.cameraL, stereo.cameraR].forEach((cam,i) => {
+    renderer.setViewport(i*w/2,0,w/2,h);
+    renderer.setScissor(i*w/2,0,w/2,h);
+    renderer.render(scene,cam);
+  });
+});
+</script>
+</body>
+</html>
