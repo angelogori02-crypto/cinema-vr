@@ -1,0 +1,717 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#05050a">
+<title>Watch party VR</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#eee;font-family:system-ui,sans-serif;overflow:hidden}
+  canvas{display:block;touch-action:none}
+  #menu{position:fixed;inset:0;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:safe center;gap:10px;padding:18px;box-sizing:border-box;background:#0b0b12;text-align:center}
+  h1{margin:0 0 2px;font-size:26px}
+  button,label.btn{font:600 16px system-ui;padding:13px 20px;border:0;border-radius:12px;background:#4c5fd7;color:#fff;width:min(320px,90%);box-sizing:border-box}
+  button:disabled{opacity:.35}
+  button.alt{background:#2a2a38}
+  input{font:600 16px system-ui;padding:12px;border-radius:10px;border:0;background:#1c1c28;color:#fff;width:min(320px,90%);box-sizing:border-box;text-align:center}
+  input[type=file]{display:none}
+  .row{display:flex;gap:8px;width:min(320px,90%)}
+  .row input{flex:1;width:auto;min-width:0}
+  .row button{width:auto;flex:1}
+  p{margin:0;max-width:380px;color:#aaa;font-size:14px;line-height:1.4}
+  p b{color:#ddd}
+  #people{width:min(320px,90%);display:flex;flex-direction:column;gap:6px}
+  .person{display:flex;justify-content:space-between;align-items:center;gap:8px;background:#1a1a26;border-radius:10px;padding:8px 12px;font-size:15px}
+  .person button{width:auto;padding:6px 10px;font-size:13px}
+  video{position:fixed;width:2px;height:2px;opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="menu">
+  <h1>Watch party</h1>
+  <input id="name" maxlength="14" placeholder="Il tuo nome">
+  <div class="row"><button id="create">Crea stanza</button></div>
+  <div class="row"><input id="code" maxlength="5" placeholder="Codice" style="text-transform:uppercase"><button id="join" class="alt">Entra</button></div>
+  <p id="status">Non connesso</p>
+  <div id="people"></div>
+  <label class="btn">Scegli un video<input id="file" type="file" accept="video/*"></label>
+  <p id="info">Nessun video scelto</p>
+  <div class="row"><button id="playBtn" class="alt">Play / Pausa</button><button id="micBtn" class="alt">Microfono: attivo</button></div>
+  <button id="vr" disabled>Entra con il visore</button>
+  <button id="flat" class="alt" disabled>Prova senza visore</button>
+  <p><b>Nel visore:</b> un tocco = play / pausa. Due tocchi = microfono on / off. Tieni premuto = ricentra.</p>
+  <p>Ognuno deve avere lo stesso film. Usa le cuffie, altrimenti la voce del film può rientrare nel microfono degli altri.</p>
+</div>
+<video id="video" playsinline></video>
+<div id="audios"></div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+const $ = id => document.getElementById(id);
+const video = $('video');
+const store = {
+  get(k, d){ try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+
+// =====================================================================
+//  COSTANTI SALA (come la sala cinema della v5)
+// =====================================================================
+const ROWS = [-3,-2,-1,0,1,2,3];
+const ROW_D = 1.3, STEP = .22, FLOOR0 = -1.25;
+const rowY = k => FLOOR0 + STEP*k;
+const HALF_W = 8, ZF = -11, ZB = 8, CEIL = 4.2;
+const STAGE_TOP = rowY(-3) + .4;
+const EYE = 1.25;
+const SCREEN_Z = -9.2, SCREEN_BASE = STAGE_TOP + .35;
+
+// posti a sedere: il primo è del creatore della stanza
+const SEATS = [
+  {row:1,x:0},{row:0,x:0},{row:1,x:-.9},{row:1,x:.9},{row:0,x:-.9},{row:0,x:.9},
+  {row:2,x:0},{row:2,x:-.9},{row:2,x:.9},{row:1,x:-1.8},{row:1,x:1.8},
+  {row:0,x:-1.8},{row:0,x:1.8},{row:2,x:-1.8},{row:2,x:1.8}
+];
+const seatOf = s => SEATS[s % SEATS.length];
+const seatVec = s => { const st = seatOf(s); return new THREE.Vector3(st.x, rowY(st.row)+EYE, st.row*ROW_D); };
+const seatXs = []; for (let x = -6.3; x <= 6.31; x += .9) seatXs.push(+x.toFixed(2));
+
+// =====================================================================
+//  RENDERER, SCENA, MATERIALI
+// =====================================================================
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x020205);
+const camera = new THREE.PerspectiveCamera(75, 1, .05, 200);
+scene.add(camera);                       // serve per l'HUD fisso alla testa
+const stereo = new THREE.StereoCamera();
+stereo.eyeSep = .064;
+
+const lam = (color, emissive = 0) => new THREE.MeshLambertMaterial({color, emissive});
+const bas = color => new THREE.MeshBasicMaterial({color});
+const M = {
+  carpet: lam(0x3a2028, 0x0c0508), wall: lam(0x3c1c26, 0x0e0508), ceil: lam(0x4a4d60, 0x0a0b10),
+  beam: lam(0x363949, 0x08080c), seat: lam(0x7c1a2e, 0x1c0408), arm: lam(0x2a2a32, 0x050508),
+  dark: lam(0x202026, 0x040406), spk: lam(0x2a2b33, 0x08080b), rim: lam(0x8a8d99, 0x1c1d22),
+  cone: lam(0x0d0d10), stage: lam(0x2a1a1e, 0x0a0506), curtA: lam(0x8a1226, 0x200308),
+  curtB: lam(0x5e0b19, 0x150206), black: lam(0x050507)
+};
+
+function box(w,h,d,m,x,y,z){ const o = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), m); o.position.set(x,y,z); scene.add(o); return o; }
+
+function speaker(w,h,d,x,y,z,rotY = 0){
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.BoxGeometry(w,h,d), M.spk));
+  const r = Math.min(w,h);
+  const cone = new THREE.Mesh(new THREE.CircleGeometry(r*.33, 24), M.cone);
+  cone.position.set(0, h > 1.4 ? h*.12 : 0, d/2 + .01);
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(r*.36, r*.05, 8, 28), M.rim);
+  rim.position.copy(cone.position); rim.position.z += .005;
+  g.add(cone, rim);
+  g.position.set(x,y,z); g.rotation.y = rotY; scene.add(g);
+}
+
+function buildRoom(){
+  // pavimento a gradoni
+  const ft = rowY(-3);
+  box(HALF_W*2, ft+3.5, 6.5, M.carpet, 0, ft-(ft+3.5)/2, (ZF-4.55)/2);
+  box(HALF_W*2, .4, 3.6, M.stage, 0, ft+.2, ZF+1.8);
+  for (const k of ROWS){ const top = rowY(k), h = top+3.5; box(HALF_W*2, h, ROW_D, M.carpet, 0, top-h/2, k*ROW_D); }
+  const bt = rowY(3); box(HALF_W*2, bt+3.5, ZB-4.55, M.carpet, 0, bt-(bt+3.5)/2, (4.55+ZB)/2);
+
+  // pareti e soffitto
+  const wallH = CEIL+3.5, wallY = (CEIL-3.5)/2;
+  box(.2, wallH, ZB-ZF, M.wall, -HALF_W-.1, wallY, (ZB+ZF)/2);
+  box(.2, wallH, ZB-ZF, M.wall,  HALF_W+.1, wallY, (ZB+ZF)/2);
+  box(HALF_W*2+.4, wallH, .2, M.wall, 0, wallY, ZB+.1);
+  box(HALF_W*2+.4, wallH, .2, M.black, 0, wallY, ZF-.1);
+  box(HALF_W*2+.4, .2, ZB-ZF+.4, M.ceil, 0, CEIL+.1, (ZB+ZF)/2);
+
+  // travi e faretti
+  const m4 = new THREE.Matrix4();
+  const beams = new THREE.InstancedMesh(new THREE.BoxGeometry(HALF_W*2,.3,.32), M.beam, 6);
+  [-9,-6,-3,0,3,6].forEach((z,i) => beams.setMatrixAt(i, m4.makeTranslation(0, CEIL-.15, z)));
+  const dg = new THREE.CircleGeometry(.22, 20); dg.rotateX(Math.PI/2);
+  const downs = new THREE.InstancedMesh(dg, bas(0xcaa27c), 25);
+  let i = 0;
+  for (const x of [-6,-3,0,3,6]) for (const z of [-7.5,-4.5,-1.5,1.5,4.5]) downs.setMatrixAt(i++, m4.makeTranslation(x, CEIL-.012, z));
+  beams.frustumCulled = downs.frustumCulled = false;
+  scene.add(beams, downs);
+  for (const s of [-1,1]) box(.16, .06, ZB-ZF-.6, bas(0x4658d8), s*(HALF_W-.35), CEIL-.04, (ZB+ZF)/2);
+
+  // poltrone
+  const n = ROWS.length*seatXs.length;
+  const cush = new THREE.InstancedMesh(new THREE.BoxGeometry(.72,.14,.64), M.seat, n);
+  const back = new THREE.InstancedMesh(new THREE.BoxGeometry(.72,.85,.12), M.seat, n);
+  const base = new THREE.InstancedMesh(new THREE.BoxGeometry(.4,.3,.4), M.dark, n);
+  const arms = new THREE.InstancedMesh(new THREE.BoxGeometry(.07,.12,.6), M.arm, ROWS.length*(seatXs.length+1));
+  [cush,back,base,arms].forEach(m => m.frustumCulled = false);
+  let a = 0; i = 0;
+  for (const k of ROWS){
+    const top = rowY(k), z = k*ROW_D;
+    for (const x of seatXs){
+      cush.setMatrixAt(i, m4.makeTranslation(x, top+.38, z));
+      back.setMatrixAt(i, m4.makeTranslation(x, top+.87, z+.3));
+      base.setMatrixAt(i, m4.makeTranslation(x, top+.15, z+.05));
+      i++;
+    }
+    for (let s = 0; s <= seatXs.length; s++) arms.setMatrixAt(a++, m4.makeTranslation(seatXs[0]-.45+s*.9, top+.5, z));
+  }
+  scene.add(cush, back, base, arms);
+
+  // casse
+  for (const s of [-1,1]){
+    speaker(1.1, 2.3, .8, s*5.8, STAGE_TOP+1.15, -9.6);
+    speaker(1.3, 1.0, .9, s*7, STAGE_TOP+.5, -9.5);
+    for (const z of [-6,-2,2,6]) speaker(.38, .6, .4, s*(HALF_W-.45), 2.1, z, s > 0 ? -Math.PI/2 : Math.PI/2);
+  }
+
+  // tende
+  for (const s of [-1,1]) for (let n2 = 0; n2 < 10; n2++){
+    const h = CEIL - STAGE_TOP;
+    box(.3, h, .22, n2%2 ? M.curtA : M.curtB, s*(5+n2*.3), STAGE_TOP+h/2, ZF+(n2%2 ? .55 : .75));
+  }
+  box(HALF_W*2, .8, .5, M.curtB, 0, CEIL-.4, ZF+.7);
+}
+buildRoom();
+
+// schermo
+const texture = new THREE.VideoTexture(video);
+texture.colorSpace = THREE.SRGBColorSpace;
+const screenMesh = new THREE.Mesh(new THREE.PlaneGeometry(1,1), new THREE.MeshBasicMaterial({color:0x1b1b28, toneMapped:false}));
+const frame = new THREE.Mesh(new THREE.BoxGeometry(1,1,.1), M.black);
+scene.add(screenMesh, frame);
+function layoutScreen(aspect){
+  let w = 8.6, h = w/aspect;
+  if (h > 4.6){ h = 4.6; w = h*aspect; }
+  const cy = SCREEN_BASE + h/2;
+  screenMesh.scale.set(w,h,1); screenMesh.position.set(0,cy,SCREEN_Z);
+  frame.scale.set(w+.5,h+.5,1); frame.position.set(0,cy,SCREEN_Z-.06);
+}
+layoutScreen(16/9);
+
+// luci
+const ambient = new THREE.AmbientLight(0xffffff, 2.4);
+const hemi = new THREE.HemisphereLight(0x8089c4, 0x80687a, 1.6);
+const glow = new THREE.PointLight(0x8899ff, 20, 30, 2);
+glow.position.set(0, 1, -7.6);
+scene.add(ambient, hemi, glow);
+let lum = store.get('lum', 1);
+const amb = document.createElement('canvas'); amb.width = 16; amb.height = 9;
+const actx = amb.getContext('2d', {willReadFrequently:true});
+let lastAmb = 0, ar = .3, ag = .3, ab = .5, al = .1;
+function updateAmbient(now){
+  if (now - lastAmb < 150) return; lastAmb = now;
+  if (!video.paused && video.readyState >= 2){
+    try {
+      actx.drawImage(video, 0, 0, 16, 9);
+      const d = actx.getImageData(0,0,16,9).data; let r=0,g=0,b=0;
+      for (let i = 0; i < d.length; i += 4){ r += d[i]; g += d[i+1]; b += d[i+2]; }
+      const n = d.length/4*255; r/=n; g/=n; b/=n;
+      const l = (r+g+b)/3, boost = l > .01 ? Math.min(1/Math.max(r,g,b,.05), 4) : 1;
+      ar += (Math.min(1,r*boost)-ar)*.5; ag += (Math.min(1,g*boost)-ag)*.5; ab += (Math.min(1,b*boost)-ab)*.5; al += (l-al)*.5;
+    } catch {}
+  }
+  glow.color.setRGB(ar, ag, ab);
+  glow.intensity = 14 + 150*al;
+  ambient.intensity = 2.4*lum; hemi.intensity = 1.6*lum;
+}
+
+// =====================================================================
+//  AVATAR (testa + spalle + nome)
+// =====================================================================
+const avatars = new Map();   // id -> {root, head, target, name}
+const palette = [0xe0764a,0x4a9ae0,0x7ae04a,0xe04a9a,0xe0d04a,0x9a4ae0,0x4ae0c8];
+function colorFor(id){ let h = 0; for (const ch of id) h = (h*31 + ch.charCodeAt(0)) | 0; return palette[Math.abs(h) % palette.length]; }
+function nameSprite(text){
+  const c = document.createElement('canvas'); c.width = 256; c.height = 64;
+  const x = c.getContext('2d');
+  x.fillStyle = 'rgba(10,10,22,.75)'; x.fillRect(0,0,256,64);
+  x.fillStyle = '#fff'; x.font = '600 34px system-ui, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText(text.slice(0,14), 128, 34, 240);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({map:t, transparent:true, depthWrite:false}));
+  s.scale.set(.7,.175,1); s.position.set(0,.5,0);
+  return s;
+}
+function ensureAvatar(id, name, seat){
+  let av = avatars.get(id);
+  if (!av){
+    const root = new THREE.Group();
+    const head = new THREE.Group();
+    const skull = new THREE.Mesh(new THREE.SphereGeometry(.17, 20, 14), lam(colorFor(id)));
+    const visor = new THREE.Mesh(new THREE.BoxGeometry(.26,.07,.05), M.black);
+    visor.position.set(0, .02, -.16);
+    head.add(skull, visor);
+    const body = new THREE.Mesh(new THREE.BoxGeometry(.5,.25,.32), lam(colorFor(id)));
+    body.position.y = -.27;
+    root.add(head, body, nameSprite(name || 'Ospite'));
+    scene.add(root);
+    av = {root, head, target: new THREE.Quaternion(), name};
+    avatars.set(id, av);
+  }
+  av.root.position.copy(seatVec(seat));
+  return av;
+}
+function removeAvatar(id){
+  const av = avatars.get(id); if (!av) return;
+  scene.remove(av.root); avatars.delete(id);
+}
+function setHead(id, q){
+  const av = avatars.get(id);
+  if (av && q) av.target.set(q[0], q[1], q[2], q[3]).normalize();
+}
+
+// =====================================================================
+//  GIROSCOPIO E HUD
+// =====================================================================
+let orient = null, yawOffset = 0, needRecenter = true, dragYaw = 0, dragPitch = 0;
+addEventListener('deviceorientation', e => { if (e.alpha !== null) orient = e; });
+const zee = new THREE.Vector3(0,0,1), up = new THREE.Vector3(0,1,0);
+const q1 = new THREE.Quaternion(-Math.SQRT1_2,0,0,Math.SQRT1_2);
+const q = new THREE.Quaternion(), qScreen = new THREE.Quaternion(), qYaw = new THREE.Quaternion();
+const euler = new THREE.Euler(), fwd = new THREE.Vector3();
+const rad = THREE.MathUtils.degToRad;
+const clamp = (v,a,b) => Math.min(b, Math.max(a, v));
+
+function updateHead(){
+  if (!orient){ camera.rotation.set(dragPitch, dragYaw, 0, 'YXZ'); return; }
+  euler.set(rad(orient.beta), rad(orient.alpha), -rad(orient.gamma), 'YXZ');
+  q.setFromEuler(euler).multiply(q1).multiply(qScreen.setFromAxisAngle(zee, -rad(screen.orientation?.angle || 0)));
+  if (needRecenter){
+    fwd.set(0,0,-1).applyQuaternion(q);
+    yawOffset = -Math.atan2(-fwd.x, -fwd.z);
+    needRecenter = false;
+  }
+  camera.quaternion.copy(qYaw.setFromAxisAngle(up, yawOffset)).multiply(q);
+}
+
+function placeCamera(){
+  const p = seatVec(MY.seat);
+  camera.position.copy(p);
+}
+
+const hud = new THREE.Group();
+hud.position.set(0, -.08, -1.1);
+camera.add(hud);
+const tcv = document.createElement('canvas'); tcv.width = 512; tcv.height = 96;
+const tctx = tcv.getContext('2d');
+const ttex = new THREE.CanvasTexture(tcv); ttex.colorSpace = THREE.SRGBColorSpace;
+const toastSprite = new THREE.Sprite(new THREE.SpriteMaterial({map:ttex, transparent:true, depthTest:false, opacity:0}));
+toastSprite.scale.set(.6, .1125, 1); toastSprite.position.set(0, .3, 0); toastSprite.renderOrder = 1000;
+hud.add(toastSprite);
+let toastUntil = 0;
+function toast(text, ms = 1500){
+  tctx.clearRect(0,0,512,96);
+  tctx.fillStyle = 'rgba(10,10,22,.78)'; tctx.fillRect(0,0,512,96);
+  tctx.fillStyle = '#fff'; tctx.font = '600 36px system-ui, sans-serif';
+  tctx.textAlign = 'center'; tctx.textBaseline = 'middle'; tctx.fillText(text, 256, 50, 490);
+  ttex.needsUpdate = true; toastUntil = performance.now() + ms;
+}
+function notify(msg){ $('status').textContent = msg; toast(msg, 2000); }
+
+// =====================================================================
+//  STATO DELLA STANZA
+// =====================================================================
+const MY = {id:null, name:'', isHost:false, order:-1, seat:0};
+let peer = null, hostId = null, roomCode = '', inRoom = false, joined = false, nextOrder = 1;
+let localStream = null, silentAudio = null, micOn = true;
+const info = new Map();       // id -> {name, seat, order} (gli altri, host compreso per gli ospiti)
+const conns = new Map();      // id -> connessione dati
+const calls = new Map();      // id -> chiamata audio
+const audioEls = new Map();   // id -> <audio>
+const silenced = new Set();   // persone che ho silenziato io
+let offset = 0;               // orologio dell'host - orologio mio
+const hostNow = () => Date.now() + offset;
+let lastState = null;         // {playing, t, at}  (at = ora dell'host)
+
+const randCode = () => Array.from({length:5}, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random()*32)]).join('');
+const nameVal = () => ($('name').value.trim() || 'Ospite').slice(0, 14);
+function makePeer(id){
+  return new Promise((res, rej) => {
+    const p = id ? new Peer(id) : new Peer();
+    p.on('open', () => res(p));
+    p.on('error', rej);
+  });
+}
+function wirePeer(){
+  peer.on('connection', c => wireConn(c));
+  peer.on('call', onCall);
+  peer.on('error', e => notify('Errore di rete: ' + e.type));
+}
+function wireConn(c){
+  conns.set(c.peer, c);
+  c.on('open', () => {
+    if (!MY.isHost && c.peer === hostId && !joined) c.send({type:'join', name: MY.name});
+    if (c.outbound) callPeer(c.peer);
+  });
+  c.on('data', d => onData(c, d));
+  c.on('close', () => dropPeer(c.peer));
+  c.on('error', () => dropPeer(c.peer));
+}
+function connectTo(id){
+  if (!peer || conns.has(id) || id === MY.id) return;
+  const c = peer.connect(id, {reliable:true});
+  c.outbound = true; wireConn(c);
+}
+function send(c, msg){ if (c && c.open) c.send(msg); }
+function broadcast(msg){ for (const c of conns.values()) send(c, msg); }
+
+// ---- microfono ----
+function silentStream(){
+  if (!silentAudio){
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    silentAudio = ctx.createMediaStreamDestination().stream;
+  }
+  return silentAudio;
+}
+async function startMedia(){
+  if (localStream) return;
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}, video:false});
+  } catch {
+    localStream = silentStream(); micOn = false;
+    notify('Microfono non disponibile: ascolti soltanto');
+  }
+  applyMic();
+}
+function applyMic(){
+  if (localStream) localStream.getAudioTracks().forEach(t => t.enabled = micOn);
+  $('micBtn').textContent = 'Microfono: ' + (micOn ? 'attivo' : 'spento');
+}
+function toggleMic(){
+  micOn = !micOn; applyMic();
+  toast(micOn ? 'Microfono acceso' : 'Microfono spento');
+}
+
+// ---- voce: chiamate audio tra tutti ----
+function callPeer(id){
+  if (!peer || calls.has(id)) return;
+  const call = peer.call(id, localStream || silentStream());
+  if (!call) return;
+  calls.set(id, call);
+  call.on('stream', s => playRemote(id, s));
+  call.on('close', () => calls.delete(id));
+  call.on('error', () => calls.delete(id));
+}
+function onCall(call){
+  calls.set(call.peer, call);
+  call.answer(localStream || silentStream());
+  call.on('stream', s => playRemote(call.peer, s));
+  call.on('close', () => calls.delete(call.peer));
+}
+function playRemote(id, stream){
+  let el = audioEls.get(id);
+  if (!el){
+    el = document.createElement('audio');
+    el.autoplay = true; el.playsInline = true;
+    $('audios').appendChild(el);
+    audioEls.set(id, el);
+  }
+  el.srcObject = stream;
+  el.muted = silenced.has(id);
+  el.play().catch(() => {});
+}
+function toggleSilence(id){
+  if (silenced.has(id)) silenced.delete(id); else silenced.add(id);
+  const el = audioEls.get(id); if (el) el.muted = silenced.has(id);
+  renderPeople();
+}
+
+// ---- crea / entra ----
+async function createRoom(){
+  if (peer) return notify('Sei già in una stanza');
+  MY.name = nameVal(); store.set('name', MY.name);
+  roomCode = randCode(); hostId = `cwp-${roomCode}-h`;
+  MY.isHost = true; MY.order = 0; MY.seat = 0;
+  await startMedia();
+  try { peer = await makePeer(hostId); }
+  catch { peer = null; notify('Impossibile creare la stanza, riprova'); return; }
+  MY.id = hostId; wirePeer();
+  info.clear(); nextOrder = 1; joined = true;
+  $('code').value = roomCode;
+  placeCamera(); enterRoomUI();
+  notify('Stanza ' + roomCode + ': condividi il codice');
+}
+async function joinRoom(){
+  const code = $('code').value.trim().toUpperCase();
+  if (!code) return notify('Scrivi il codice della stanza');
+  if (peer) return notify('Sei già in una stanza');
+  MY.name = nameVal(); store.set('name', MY.name);
+  roomCode = code; hostId = `cwp-${code}-h`; MY.isHost = false;
+  await startMedia();
+  try { peer = await makePeer(); }
+  catch { notify('Connessione non riuscita'); return; }
+  MY.id = peer.id; wirePeer();
+  const c = peer.connect(hostId, {reliable:true});
+  c.outbound = true; wireConn(c);
+  startClockSync();
+  enterRoomUI();
+  notify('Entro nella stanza ' + code + '…');
+}
+function enterRoomUI(){ inRoom = true; renderPeople(); updateStatus(); }
+function updateStatus(){
+  if (!inRoom) return;
+  const n = info.size + 1;
+  $('status').textContent = `Stanza ${roomCode} · ${n} ${n === 1 ? 'persona' : 'persone'}`;
+}
+
+// ---- lista delle persone ----
+function renderPeople(){
+  const box = $('people'); box.textContent = '';
+  if (!inRoom) return;
+  const rows = [{id:MY.id, name:MY.name, self:true}, ...[...info].map(([id,v]) => ({id, name:v.name}))];
+  for (const r of rows){
+    const div = document.createElement('div'); div.className = 'person';
+    const s = document.createElement('span'); s.textContent = (r.self ? 'Tu: ' : '') + r.name;
+    div.appendChild(s);
+    if (!r.self){
+      const b = document.createElement('button'); b.className = 'alt';
+      b.textContent = silenced.has(r.id) ? 'Riattiva audio' : 'Silenzia per me';
+      b.onclick = () => toggleSilence(r.id);
+      div.appendChild(b);
+    }
+    box.appendChild(div);
+  }
+}
+
+// ---- messaggi ----
+function onData(c, d){
+  switch (d.type){
+    case 'join':    if (MY.isHost) hostOnJoin(c, d.name); break;
+    case 'welcome': onWelcome(d); break;
+    case 'roster':  applyRoster(d.list); break;
+    case 'state':   applyState(d); break;
+    case 'head':    setHead(c.peer, d.q); break;
+    case 'ping':    if (MY.isHost) send(c, {type:'pong', t0:d.t0, th:Date.now()}); break;
+    case 'pong':    onPong(d); break;
+  }
+}
+function rosterList(){
+  return [{id:MY.id, name:MY.name, seat:0, order:0}, ...[...info].map(([id,v]) => ({id, ...v}))];
+}
+function broadcastRoster(){ broadcast({type:'roster', list: rosterList()}); }
+function currentState(){ return {playing: !video.paused, t: video.currentTime || 0, at: hostNow()}; }
+
+function hostOnJoin(c, name){
+  if (info.has(c.peer)) return;
+  const order = nextOrder++, seat = order % SEATS.length;
+  const nm = String(name || 'Ospite').slice(0, 14);
+  info.set(c.peer, {name: nm, seat, order});
+  ensureAvatar(c.peer, nm, seat);
+  send(c, {type:'welcome', order, seat, list: rosterList(), state: currentState()});
+  broadcastRoster();
+  renderPeople(); updateStatus();
+}
+function onWelcome(d){
+  joined = true;
+  MY.order = d.order; MY.seat = d.seat;
+  placeCamera();
+  applyRoster(d.list);
+  if (d.state) applyState(d.state);
+  renderPeople(); updateStatus();
+}
+function applyRoster(list){
+  const seen = new Set();
+  for (const e of list){
+    if (e.id === MY.id){ MY.order = e.order; MY.seat = e.seat; placeCamera(); continue; }
+    seen.add(e.id);
+    info.set(e.id, {name:e.name, seat:e.seat, order:e.order});
+    ensureAvatar(e.id, e.name, e.seat);
+    // ogni ospite si collega solo a chi è entrato prima di lui: nessuna doppia connessione
+    if (e.order < MY.order && !conns.has(e.id)) connectTo(e.id);
+  }
+  for (const id of [...info.keys()]) if (!seen.has(id)) dropPeer(id, true);
+  renderPeople(); updateStatus();
+}
+function dropPeer(id, quiet){
+  conns.delete(id);
+  calls.get(id)?.close?.(); calls.delete(id);
+  const el = audioEls.get(id); if (el){ el.remove(); audioEls.delete(id); }
+  removeAvatar(id);
+  const had = info.delete(id);
+  if (id === hostId && !MY.isHost && !quiet) notify('Connessione alla stanza caduta');
+  if (MY.isHost && had && !quiet) broadcastRoster();
+  renderPeople(); updateStatus();
+}
+
+// ---- orologio: l'host è il riferimento ----
+let best = null, pingTimer = null, pings = 0;
+function startClockSync(){
+  clearInterval(pingTimer); pings = 0;
+  pingTimer = setInterval(() => {
+    const hl = conns.get(hostId);
+    if (pings >= 12){ clearInterval(pingTimer); return; }
+    if (!hl || !hl.open) return;
+    pings++; hl.send({type:'ping', t0: Date.now()});
+  }, 1000);
+}
+function onPong(d){
+  const t1 = Date.now(), rtt = t1 - d.t0;
+  if (!best || rtt < best.rtt){ best = {rtt, off: d.th - (d.t0 + t1)/2}; offset = best.off; }
+}
+
+// ---- play / pausa sincronizzati ----
+function applyState(s){
+  lastState = {playing: !!s.playing, t: +s.t || 0, at: +s.at || hostNow()};
+  syncNow(true);
+}
+function syncNow(hard){
+  if (!lastState || video.readyState < 1) return;
+  let exp = lastState.t + (lastState.playing ? (hostNow() - lastState.at)/1000 : 0);
+  if (isFinite(video.duration)) exp = Math.min(exp, video.duration);
+  exp = Math.max(0, exp);
+  if (lastState.playing){
+    if (hard || Math.abs(video.currentTime - exp) > .35) video.currentTime = exp;
+    if (video.paused) video.play().catch(() => {});
+  } else {
+    if (!video.paused) video.pause();
+    if (Math.abs(video.currentTime - exp) > .05) video.currentTime = exp;
+  }
+}
+function togglePlay(){
+  if (!video.src) return notify('Scegli prima un video');
+  const playing = video.paused;
+  const st = {type:'state', playing, t: video.currentTime, at: hostNow()};
+  applyState(st); broadcast(st);
+  toast(playing ? 'Play' : 'Pausa');
+}
+
+// ---- la mia testa agli altri ----
+let headAt = 0;
+function sendHead(now){
+  if (!inRoom || now - headAt < 80) return;
+  headAt = now;
+  const v = camera.quaternion;
+  broadcast({type:'head', q:[v.x, v.y, v.z, v.w].map(n => +n.toFixed(4))});
+}
+
+// ---- video locale ----
+$('file').addEventListener('change', e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  if (video.src) URL.revokeObjectURL(video.src);
+  $('vr').disabled = $('flat').disabled = true;
+  video.src = URL.createObjectURL(f);
+  $('info').textContent = f.name;
+});
+video.addEventListener('loadedmetadata', () => {
+  layoutScreen(video.videoWidth / video.videoHeight);
+  screenMesh.material.map = texture;
+  screenMesh.material.color.set(0xffffff);
+  screenMesh.material.needsUpdate = true;
+  $('vr').disabled = $('flat').disabled = false;
+  syncNow(true);
+});
+video.addEventListener('error', () => $('info').textContent = 'Formato non supportato. Prova un MP4 (H.264).');
+setInterval(() => { if (running && lastState && lastState.playing) syncNow(false); }, 700);
+
+// =====================================================================
+//  AVVIO / USCITA
+// =====================================================================
+let running = false, vrMode = false, wakeLock = null;
+
+async function start(vr){
+  vrMode = vr; running = true; needRecenter = true;
+  if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function'){
+    try { await DeviceOrientationEvent.requestPermission(); } catch {}
+  }
+  if (!inRoom) video.play().catch(() => {});
+  $('menu').style.display = 'none';
+  try { await document.documentElement.requestFullscreen(); } catch {}
+  try { await screen.orientation.lock('landscape'); } catch {}
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+  try { history.pushState({vr:1}, ''); } catch {}
+  resize();
+  setTimeout(() => needRecenter = true, 1200);
+  if (inRoom && lastState) syncNow(true);
+}
+function stop(){
+  if (!running) return;
+  running = false; video.pause();
+  wakeLock?.release?.(); wakeLock = null;
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  $('menu').style.display = 'flex';
+}
+
+$('name').value = store.get('name', '');
+$('create').onclick = createRoom;
+$('join').onclick = joinRoom;
+$('micBtn').onclick = toggleMic;
+$('playBtn').onclick = togglePlay;
+$('vr').onclick = () => start(true);
+$('flat').onclick = () => start(false);
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement) stop(); });
+addEventListener('popstate', () => { if (running) stop(); });
+
+// ---- tocchi nel visore ----
+let down = null, tapCount = 0, tapTimer = null;
+const el = renderer.domElement;
+el.addEventListener('pointerdown', e => {
+  down = {x:e.clientX, y:e.clientY, moved:false, long:false};
+  down.timer = setTimeout(() => {
+    down.long = true; needRecenter = true; dragYaw = dragPitch = 0;
+    tapCount = 0; clearTimeout(tapTimer);
+    toast('Schermo ricentrato');
+  }, 700);
+});
+el.addEventListener('pointermove', e => {
+  if (!down) return;
+  const dx = e.clientX - down.x, dy = e.clientY - down.y;
+  if (!down.moved && Math.hypot(dx,dy) < 10) return;
+  down.moved = true; clearTimeout(down.timer);
+  dragYaw += dx*.004; dragPitch += dy*.004;
+  down.x = e.clientX; down.y = e.clientY;
+});
+el.addEventListener('pointerup', () => {
+  if (!down) return;
+  clearTimeout(down.timer);
+  const ok = !down.moved && !down.long;
+  down = null;
+  if (!ok) return;
+  tapCount++;
+  clearTimeout(tapTimer);
+  tapTimer = setTimeout(() => {
+    const n = tapCount; tapCount = 0;
+    if (n >= 2) toggleMic(); else togglePlay();
+  }, 320);
+});
+el.addEventListener('pointercancel', () => { clearTimeout(down?.timer); down = null; });
+
+function resize(){ renderer.setSize(innerWidth, innerHeight); }
+addEventListener('resize', resize);
+resize();
+
+renderer.setAnimationLoop(() => {
+  if (!running) return;
+  const now = performance.now();
+  updateHead();
+  updateAmbient(now);
+  placeCamera();
+  for (const av of avatars.values()) av.head.quaternion.slerp(av.target, .3);
+  sendHead(now);
+  toastSprite.material.opacity = clamp((toastUntil - now)/300, 0, 1);
+
+  const w = innerWidth, h = innerHeight;
+  camera.aspect = w/h; camera.updateProjectionMatrix(); camera.updateMatrixWorld();
+  if (!vrMode){
+    renderer.setScissorTest(false); renderer.setViewport(0,0,w,h);
+    renderer.render(scene, camera); return;
+  }
+  camera.aspect = (w/2)/h; camera.updateProjectionMatrix();
+  stereo.aspect = 1; stereo.update(camera);
+  renderer.setScissorTest(true);
+  [stereo.cameraL, stereo.cameraR].forEach((cam, i) => {
+    renderer.setViewport(i*w/2, 0, w/2, h);
+    renderer.setScissor(i*w/2, 0, w/2, h);
+    renderer.render(scene, cam);
+  });
+});
+</script>
+</body>
+</html>
